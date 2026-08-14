@@ -1,0 +1,134 @@
+"""
+app.py - Project Mars: an AI co-engineering team for designing a rocket capable of
+reaching space, grounded in a local knowledge base of ingested rocketry papers.
+
+Run with: streamlit run app.py
+"""
+
+import io
+import json
+
+import streamlit as st
+from dotenv import load_dotenv
+from pypdf import PdfReader
+
+from ai_engine import call_ai, AIServiceError
+from knowledge_base import KnowledgeBase
+
+load_dotenv()
+
+st.set_page_config(page_title="Project Mars", page_icon="🚀", layout="wide")
+
+# ---------------- session state ----------------
+if "messages" not in st.session_state:
+    st.session_state.messages = []  # [{"role": "user"/"assistant", "content": str}]
+if "kb" not in st.session_state:
+    st.session_state.kb = KnowledgeBase()
+
+kb: KnowledgeBase = st.session_state.kb
+
+# ---------------- sidebar ----------------
+with st.sidebar:
+    st.title("🚀 Project Mars")
+    st.caption("Your AI rocket engineering team")
+
+    stats = kb.stats()
+    col1, col2 = st.columns(2)
+    col1.metric("KB chunks", stats["num_chunks"])
+    col2.metric("Sources", stats["num_sources"])
+
+    with st.expander("Sources currently indexed"):
+        if stats["sources"]:
+            for s in stats["sources"]:
+                st.write(f"- {s}")
+        else:
+            st.write("No documents indexed yet. Upload a PDF below, or run `ingest.py`.")
+
+    st.divider()
+    st.subheader("Add a paper (PDF)")
+    uploaded = st.file_uploader("Upload a rocketry paper", type=["pdf"])
+    if uploaded is not None and st.button("Index this PDF"):
+        try:
+            reader = PdfReader(io.BytesIO(uploaded.getvalue()))
+            text = "\n".join((p.extract_text() or "") for p in reader.pages)
+            n = kb.add_document(text, source=f"upload:{uploaded.name}")
+            with st.spinner("Rebuilding index..."):
+                kb.build_index()
+                kb.save()
+            st.success(f"Indexed {uploaded.name} ({n} chunks).")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Couldn't read that PDF: {e}")
+
+    st.caption(
+        "For bulk ingestion from arXiv or NASA NTRS, run `python ingest.py --help` "
+        "in a terminal — see the README."
+    )
+
+    st.divider()
+    if st.button("🗑️ Clear conversation"):
+        st.session_state.messages = []
+        st.rerun()
+
+# ---------------- main chat ----------------
+st.header("Project Mars: Design Room")
+st.caption(
+    "Bring your ideas. I'll act as your propulsion, structures, avionics, and systems "
+    "engineering team — grounded in the papers indexed in the sidebar, and in general "
+    "aerospace engineering principles otherwise."
+)
+
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+
+user_input = st.chat_input("What are we working on today?")
+
+if user_input:
+    st.session_state.messages.append({"role": "user", "content": user_input})
+    with st.chat_message("user"):
+        st.markdown(user_input)
+
+    with st.chat_message("assistant"):
+        reply = None
+        with st.spinner("Consulting the engineering team..."):
+            retrieved = kb.search(user_input, top_k=5)
+            try:
+                reply = call_ai(st.session_state.messages, retrieved_chunks=retrieved)
+            except AIServiceError as e:
+                st.error(str(e))
+            except Exception:
+                st.error(
+                    "The AI service is temporarily unavailable, please try again in a moment."
+                )
+
+        if reply:
+            st.markdown(reply)
+
+            if retrieved:
+                with st.expander(f"📎 {len(retrieved)} reference(s) used"):
+                    for r in retrieved:
+                        st.caption(f"{r['source']}  ·  relevance {r['score']:.2f}")
+
+            st.session_state.messages.append({"role": "assistant", "content": reply})
+
+            # --- Copy-to-clipboard button for this reply ---
+            reply_js = json.dumps(reply)
+            st.components.v1.html(
+                f"""
+                <button id="mars_copy_btn" style="
+                    padding:6px 14px;border-radius:6px;border:1px solid #b0b0b0;
+                    background:#f5f5f5;cursor:pointer;font-size:13px;">
+                    📋 Copy response to clipboard
+                </button>
+                <script>
+                const btn = document.getElementById('mars_copy_btn');
+                btn.addEventListener('click', () => {{
+                    navigator.clipboard.writeText({reply_js});
+                    btn.innerText = '✅ Copied!';
+                    setTimeout(() => btn.innerText = '📋 Copy response to clipboard', 1500);
+                }});
+                </script>
+                """,
+                height=45,
+            )
